@@ -7655,6 +7655,7 @@ Environment:
   undo [--squad S]                   undo a fresh scaffold: the squad and its recruits go
   squads [--json]                    every squad
   status [--squad S] [--json]        one squad: members, orders, objectives, its operation
+  agents                             agent choices and enabled ACP models
   roster [--json]                    every unit, its rank and record
   deploy [--squad S] "<task>"        this conversation commands the squad on the task (prints the orders)
          [--new]                     or: a new Alma chat in the project commands it
@@ -7679,8 +7680,8 @@ The commander, during an operation (this conversation's; --op ID for another):
   watch                              the operation as it stands (shows each member's resolved @base)
   pause | resume                     hold the squad, or let it go on
   ops [--squad S]                    operations, newest first
-  recruit [--role cmd|eng|rev|sco] [--agent alma|claude|codex|pi|omp|agy] [--model M] [--base local|ID|LABEL] [--callsign C] [--squad S] [--area DIR]
-  unit <callsign> [--agent alma|claude|codex|pi|omp|agy] [--model M] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…
+  recruit [--role cmd|eng|rev|sco] [--agent alma|claude|codex|pi|omp|agy|acp:ID] [--model M] [--base local|ID|LABEL] [--callsign C] [--squad S] [--area DIR]
+  unit <callsign> [--agent alma|claude|codex|pi|omp|agy|acp:ID] [--model M] [--role R] [--base local|none|ID|LABEL] [--note "<text>"]…
   dismiss <callsign>
   objectives [--squad S] "<cmd>" [--dir DIR] …   replace the objectives (each "<cmd>" or "DIR:<cmd>")
   orders [--squad S] [--base auto|local|ID|LABEL] [--budget USD] [--time MIN] [--worktrees on|off] [--push-main on|off] [--ask-only on|off]
@@ -7688,6 +7689,8 @@ The commander, during an operation (this conversation's; --op ID for another):
   export <callsign> > unit.json | import unit.json   take a unit to another computer
   bases [--json]                     this computer and the paired ones: load, toolchains, free slots
 Agents: alma, claude, codex, pi, omp, agy (both pi and omp launch coding sessions in Herdr).
+        For an enabled ACP provider use --agent acp:ID [--model MODEL_ID].
+        Run \`alma legion agents\` for IDs. Omitting --model picks its first enabled model.
 Bases: pass "local" (or "here"/"this") for this computer — do not pass your local hostname;
        "auto" picks by load/toolchain; or pass a paired remote computer's id/label from \`alma legion bases\`.
 Without --squad: the squad of the project this folder is in.`;
@@ -7727,7 +7730,55 @@ Without --squad: the squad of the project this folder is in.`;
         const cap = c => c.replace(/(^|-)([a-z])/g, (_, a, b) => a + b.toUpperCase());
         const AG = { alma: 'Alma', claude: 'Claude Code', codex: 'Codex', pi: 'pi', omp: 'omp', agy: 'agy' };
         const ROLE = { cmd: 'commander', eng: 'engineer', rev: 'reviewer', sco: 'scout' };
-        const unitLine = u => `${cap(u.callsign).padEnd(10)} ${(ROLE[u.role] || u.role).padEnd(10)} ${(AG[u.agent] || u.agent)}${u.model ? ` · ${u.model}` : ''}${u.computer ? ` on ${u.computer.label}` : ''} — ${u.rankName}, ${u.stats.wins}/${u.stats.ops} won`;
+        let models;
+        const enabledModels = async () => (models ??= await api('GET', '/api/models'));
+        const acpModels = async () => (await enabledModels()).filter(m => m.providerType === 'acp');
+        if (sub === 'agents') {
+            for (const [id, name] of Object.entries(AG)) console.log(`${id}  ${name}`);
+            for (const m of await acpModels()) console.log(`acp:${m.providerId}  ${m.providerName || m.providerId} (ACP)  --model ${m.id}`);
+            return;
+        }
+        // Use the same Alma chat as --agent alma --model provider:model.
+        // Native coding agents have their own model IDs outside /api/models.
+        const unitAgent = async (unit, role) => {
+            const agent = flag('--agent');
+            const model = flag('--model');
+            if (agent && !Object.hasOwn(AG, agent)) {
+                const id = agent.replace(/^acp:/, '');
+                const choices = (await acpModels()).filter(m => m.providerId === id);
+                if (!choices.length) {
+                    console.error(`Unknown agent ${agent}. Run 'alma legion agents' for enabled choices.`);
+                    process.exit(1);
+                }
+                const choice = model ? choices.find(m => m.id === model || `${id}:${m.id}` === model) : choices[0];
+                if (!choice) {
+                    console.error(`Unknown model ${model} for ${agent}. Enabled models: ${choices.map(m => m.id).join(', ')}`);
+                    process.exit(1);
+                }
+                return { agent: 'alma', model: `${id}:${choice.id}` };
+            }
+            if (!model) return { agent, model };
+            let current;
+            if (unit && !agent) {
+                const { units } = await call('GET', '/api/legion/roster');
+                current = units.find(u => u.id === unit.toLowerCase() || u.callsign === unit.toLowerCase());
+            }
+            if ((agent || current?.agent || (role === 'cmd' ? 'alma' : 'claude')) !== 'alma') return { agent, model };
+            const list = await enabledModels();
+            if (list.some(m => `${m.providerId}:${m.id}` === model)) return { agent, model };
+            // A model-only edit of an ACP unit can use the short id too.
+            const provider = current?.model?.split(':')[0];
+            if (provider && list.some(m => m.providerType === 'acp' && m.providerId === provider && m.id === model)) {
+                return { model: `${provider}:${model}` };
+            }
+            console.error(`Unknown model ${model}. Use an enabled provider:model from 'alma models'.`);
+            process.exit(1);
+        };
+        const unitLine = u => {
+            const acp = u.agent === 'alma' && models?.find(m => m.providerType === 'acp' && u.model === `${m.providerId}:${m.id}`);
+            const name = acp ? `${acp.providerName || acp.providerId} (ACP)` : AG[u.agent] || u.agent;
+            return `${cap(u.callsign).padEnd(10)} ${(ROLE[u.role] || u.role).padEnd(10)} ${name}${u.model ? ` · ${u.model}` : ''}${u.computer ? ` on ${u.computer.label}` : ''} — ${u.rankName}, ${u.stats.wins}/${u.stats.ops} won`;
+        };
         const squadOut = s => {
             const lines = [`${s.name}  (${s.id})  ${s.cwd}`, `formation: ${s.formation}${s.scaffold ? ` · fresh scaffold (${s.scaffold.template}; \`alma legion undo\` takes it back)` : ''}`];
             for (const x of s.slots) if (x.unit) lines.push(`  ${unitLine(x.unit)}${x.area ? `  [${x.area}]` : ''}${x.recruit ? '  new' : ''}`);
@@ -7773,6 +7824,7 @@ Without --squad: the squad of the project this folder is in.`;
         }
         if (sub === 'roster') {
             const o = await call('GET', '/api/legion/roster');
+            if (!json && o.units.some(u => u.agent === 'alma' && u.model)) await enabledModels();
             if (json) console.log(JSON.stringify(o, null, 2));
             else console.log(o.units.length ? o.units.map(unitLine).join('\n') : 'The roster is empty. `alma legion init` recruits a squad.');
             return;
@@ -7843,10 +7895,10 @@ Without --squad: the squad of the project this folder is in.`;
         if (sub === 'recruit') {
             const baseRaw = flag('--base') ?? flag('--computer');
             const computer = await resolveUnitComputer(baseRaw);
+            const role = flag('--role');
             const u = await call('POST', '/api/legion/unit/recruit', {
-                role: flag('--role'),
-                agent: flag('--agent'),
-                model: flag('--model'),
+                role,
+                ...(await unitAgent(undefined, role)),
                 callsign: flag('--callsign'),
                 squad: squadFlag(),
                 area: flag('--area'),
@@ -7866,8 +7918,7 @@ Without --squad: the squad of the project this folder is in.`;
             const computer = await resolveUnitComputer(baseRaw);
             const u = await call('POST', '/api/legion/unit/update', {
                 unit,
-                agent: flag('--agent'),
-                model: flag('--model'),
+                ...(await unitAgent(unit)),
                 role: flag('--role'),
                 ...(computer !== undefined ? { computer } : {}),
                 ...(notes.length ? { notes } : {}),
